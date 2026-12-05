@@ -8,7 +8,8 @@
  * - Post-stream standard body-parsers for /auth, /queue, /admin
  * - Resilient warm-boot telemetry harvester with shared Promise deduplication
  * - ACS-1 dynamic timeUntilNextPercent normalization, weighted V5 dispatch projection,
- *   adaptive polling escalation (10m -> 2m -> 60s floor), and 5.5% circuit breaker
+ *   PoNR master Anlas spend tracking (`recordAnlasSpend`), adaptive polling escalation
+ *   (10m -> 2m -> 60s floor), and 5.5% circuit breaker
  * - Cold-to-warm V5 personal reserve seeding (`seedApprovedUserV5Ledgers`) for pre-existing
  *   approved principals so offline users do not lose multi-day rollover days post-deploy
  * - Authoritative master subscription billing-cycle tracking (active, tier, expiresAt,
@@ -577,6 +578,27 @@ function recordV5Dispatch(model, isBasePaid = false) {
 }
 
 /**
+ * Decrements the cached master account Anlas pool immediately on PoNR settlement
+ * so administrative HUD metrics reflect real consumption without waiting for the
+ * next scheduled `/user/subscription` sync.
+ *
+ * @param {number} amount - Non-negative integer Anlas consumed upstream.
+ * @returns {boolean} True if master Anlas cache was updated.
+ */
+function recordAnlasSpend(amount) {
+  if (
+    master_anlas_total === null ||
+    typeof amount !== 'number' ||
+    !Number.isFinite(amount) ||
+    amount <= 0
+  ) {
+    return false;
+  }
+  master_anlas_total = Math.max(0, master_anlas_total - Math.trunc(amount));
+  return true;
+}
+
+/**
  * Resets in-memory telemetry projection and subscription state to boot defaults (for deterministic tests).
  * Supersedes any in-flight persistence retries via monotonic sequence increment.
  *
@@ -979,6 +1001,7 @@ app.use((req, res, next) => {
     get masterAnlas() { return master_anlas_total; },
     getProjectionSnapshot: (now = Date.now()) => getTelemetrySnapshot(now),
     recordDispatch: (model, isBasePaid = false) => recordV5Dispatch(model, isBasePaid),
+    recordAnlasSpend: (amount) => recordAnlasSpend(amount),
     persistSurplusPool: (poolNcp) => persistSurplusPool(poolNcp),
     triggerSync: () => {
       const config = getRuntimeConfig();
@@ -1133,6 +1156,7 @@ module.exports = {
   getTelemetrySnapshot,
   applyUsageTelemetry,
   recordV5Dispatch,
+  recordAnlasSpend,
   resetTelemetryState,
   hydrateSubscriptionState,
   persistSubscriptionCycleState,

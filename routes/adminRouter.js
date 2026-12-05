@@ -6,6 +6,8 @@
  * and operator CLI callers that authenticate via ADMIN_SECRET_KEY without userscript headers.
  * Exposes dual-ledger Anlas/V5 NCP telemetry, Cluster Surplus state, billing-cycle-segregated
  * period usage & historical archives (`GET /admin/cycles`, `?cycle_epoch=` on `/devices` & `/global-stats`),
+ * unified canonical personal summaries (`GET /admin/user-summary`), live queue inspection/eviction
+ * (`GET /admin/queue`, `POST /admin/queue/evict`), manual telemetry refresh (`POST /admin/refresh-telemetry`),
  * immediate principal ledger sync on approval/linking/tier updates, and atomic balance adjustment /
  * debt reconciliation controls.
  * Supports canonical user_id, discord_id, and browser_id resolution across governance endpoints
@@ -36,6 +38,111 @@ function getConfig() {
 function isOptionalNonEmptyString(value) {
   if (value === undefined || value === null) return true;
   return typeof value === 'string' && value.trim().length > 0;
+}
+
+/**
+ * Resolves the normalized cluster operational state identifier matching `/auth/status`.
+ *
+ * @param {object} telemetrySnap - Telemetry projection snapshot.
+ * @param {number} availableSurplusNcp - Spendable Bucket 2 surplus NCP.
+ * @param {object} config - Validated system configuration manifest.
+ * @returns {'token_expired'|'telemetry_offline'|'frozen'|'throttled'|'surplus_active'|'reserve_mode'}
+ */
+function deriveClusterState(telemetrySnap, availableSurplusNcp, config) {
+  if (telemetrySnap.masterTokenExpired) {
+    return 'token_expired';
+  }
+  if (telemetrySnap.lastFetched === 0) {
+    return 'telemetry_offline';
+  }
+  if (!telemetrySnap.subscriptionActive || telemetrySnap.isHardLocked) {
+    return 'frozen';
+  }
+  if (telemetrySnap.percent <= 15) {
+    return 'throttled';
+  }
+  if (telemetrySnap.percent > config.V5_SURPLUS_THRESHOLD_PERCENT || availableSurplusNcp > 0) {
+    return 'surplus_active';
+  }
+  return 'reserve_mode';
+}
+
+/**
+ * Computes milliseconds remaining until the next whole integer percent of V5 replenishment.
+ *
+ * @param {object} telemetrySnap - Telemetry projection snapshot.
+ * @returns {number|null} Milliseconds until next percent, 0 if full, or null if offline/expired.
+ */
+function computeNextPercentEtaMs(telemetrySnap) {
+  if (!telemetrySnap || telemetrySnap.lastFetched === 0 || telemetrySnap.masterTokenExpired) {
+    return null;
+  }
+  if (telemetrySnap.rawProjected >= 100) {
+    return 0;
+  }
+  const periodSec = telemetrySnap.activePeriodSeconds;
+  if (typeof periodSec !== 'number' || !Number.isFinite(periodSec) || periodSec <= 0) {
+    return null;
+  }
+  const fractional = telemetrySnap.rawProjected - Math.floor(telemetrySnap.rawProjected);
+  const remainingPct = 1 - fractional;
+  return Math.max(0, Math.round(remainingPct * periodSec * 1000));
+}
+
+/**
+ * Resolves a complete telemetry snapshot object normalized for admin API responses.
+ *
+ * @param {object} req - Express request object.
+ * @param {object} config - Validated system configuration manifest.
+ * @param {number} [now=Date.now()] - Epoch timestamp in ms.
+ * @returns {object} Telemetry summary fields.
+ */
+function buildAdminTelemetryView(req, config, now = Date.now()) {
+  const telemetrySnap = (req.telemetry && typeof req.telemetry.getProjectionSnapshot === 'function')
+    ? req.telemetry.getProjectionSnapshot(now)
+    : {
+      percent: req.telemetry?.percent ?? 100,
+      rawProjected: req.telemetry?.rawPercent ?? (req.telemetry?.percent ?? 100),
+      isNegative: req.telemetry?.isNegative ?? false,
+      lastFetched: req.telemetry?.lastFetched ?? 0,
+      isHardLocked: req.telemetry?.isHardLocked ?? false,
+      masterTokenExpired: req.telemetry?.masterTokenExpired ?? false,
+      nominalDailyCompute: req.telemetry?.nominalDailyCompute ?? config.NOMINAL_DAILY_V5_COMPUTE,
+      timeUntilNextPercent: req.telemetry?.timeUntilNextPercent ?? null,
+      activePeriodSeconds: req.telemetry?.activePeriodSeconds ?? ((86400 * 17.28) / config.NOMINAL_DAILY_V5_COMPUTE),
+      subscriptionActive: req.telemetry?.subscriptionActive ?? true,
+      isGracePeriod: req.telemetry?.isGracePeriod ?? false,
+      masterExpiresAt: req.telemetry?.masterExpiresAt ?? null,
+      activeCycleEpoch: req.telemetry?.activeCycleEpoch ?? null,
+      masterAnlas: req.telemetry?.masterAnlas ?? null
+    };
+
+  const surplusAvailable = queueManager.getAvailableSurplusNcp();
+  const isColdOrExpired = telemetrySnap.lastFetched === 0;
+
+  return {
+    snap: telemetrySnap,
+    view: {
+      master_v5_percent: isColdOrExpired ? null : telemetrySnap.percent,
+      master_v5_raw_percent: isColdOrExpired ? null : telemetrySnap.rawProjected,
+      master_v5_is_negative: isColdOrExpired ? false : telemetrySnap.isNegative,
+      is_hard_locked: telemetrySnap.isHardLocked,
+      master_token_expired: Boolean(telemetrySnap.masterTokenExpired),
+      cluster_state: deriveClusterState(telemetrySnap, surplusAvailable, config),
+      time_until_next_percent: isColdOrExpired ? null : telemetrySnap.timeUntilNextPercent,
+      next_percent_eta_ms: computeNextPercentEtaMs(telemetrySnap),
+      active_period_seconds: telemetrySnap.activePeriodSeconds,
+      nominal_daily_compute: telemetrySnap.nominalDailyCompute,
+      v5_surplus_threshold_percent: config.V5_SURPLUS_THRESHOLD_PERCENT,
+      v5_circuit_breaker_percent: config.V5_CIRCUIT_BREAKER_PERCENT,
+      last_fetched_at: telemetrySnap.lastFetched,
+      subscription_active: telemetrySnap.masterTokenExpired ? false : (isColdOrExpired ? null : telemetrySnap.subscriptionActive),
+      is_grace_period: isColdOrExpired ? false : telemetrySnap.isGracePeriod,
+      master_expires_at: telemetrySnap.masterExpiresAt,
+      active_cycle_epoch: telemetrySnap.activeCycleEpoch,
+      master_anlas: telemetrySnap.masterAnlas
+    }
+  };
 }
 
 /**
@@ -75,6 +182,82 @@ function parseCycleFilterParam(rawCycleParam, activeCycleEpoch) {
     mode: 'cycle',
     cycleEpoch: parsed,
     isActiveCycle: parsed === effectiveActive
+  };
+}
+
+/**
+ * Queries archived and active subscription billing periods for cycle switcher UIs.
+ *
+ * @param {object} req - Express request carrying telemetry state.
+ * @returns {Promise<{active_cycle_epoch: number|null, cycles: Array<object>}>}
+ */
+async function listSubscriptionCycles(req) {
+  const activeEpoch = req.telemetry?.activeCycleEpoch ?? null;
+  const rows = await all(
+    `SELECT sp.cycle_epoch, sp.expires_at, sp.started_at,
+            COALESCE(SUM(pu.anlas_consumed), 0) as total_anlas,
+            COALESCE(SUM(pu.v5_high_gens + pu.v5_medium_gens), 0) as total_v5,
+            COALESCE(SUM(pu.legacy_image_gens), 0) as total_legacy_images,
+            COALESCE(SUM(pu.upscale_gens), 0) as total_upscales,
+            COALESCE(SUM(pu.vibe_encodes), 0) as total_vibes,
+            COALESCE(SUM(pu.text_gens), 0) as total_text_gens
+     FROM subscription_periods sp
+     LEFT JOIN period_usage pu ON pu.cycle_epoch = sp.cycle_epoch
+     GROUP BY sp.cycle_epoch
+     ORDER BY sp.cycle_epoch DESC`
+  );
+
+  const seenEpochs = new Set(rows.map(r => r.cycle_epoch));
+  const distinctUsageEpochs = await all('SELECT DISTINCT cycle_epoch FROM period_usage ORDER BY cycle_epoch DESC');
+  for (const row of distinctUsageEpochs) {
+    if (!seenEpochs.has(row.cycle_epoch)) {
+      const agg = await get(
+        `SELECT COALESCE(SUM(anlas_consumed), 0) as total_anlas,
+                COALESCE(SUM(v5_high_gens + v5_medium_gens), 0) as total_v5,
+                COALESCE(SUM(legacy_image_gens), 0) as total_legacy_images,
+                COALESCE(SUM(upscale_gens), 0) as total_upscales,
+                COALESCE(SUM(vibe_encodes), 0) as total_vibes,
+                COALESCE(SUM(text_gens), 0) as total_text_gens
+         FROM period_usage WHERE cycle_epoch = ?`,
+        [row.cycle_epoch]
+      );
+      rows.push({
+        cycle_epoch: row.cycle_epoch,
+        expires_at: null,
+        started_at: row.cycle_epoch,
+        total_anlas: agg?.total_anlas || 0,
+        total_v5: agg?.total_v5 || 0,
+        total_legacy_images: agg?.total_legacy_images || 0,
+        total_upscales: agg?.total_upscales || 0,
+        total_vibes: agg?.total_vibes || 0,
+        total_text_gens: agg?.total_text_gens || 0
+      });
+      seenEpochs.add(row.cycle_epoch);
+    }
+  }
+
+  if (activeEpoch && !seenEpochs.has(activeEpoch)) {
+    rows.unshift({
+      cycle_epoch: activeEpoch,
+      expires_at: req.telemetry?.masterExpiresAt ?? null,
+      started_at: activeEpoch,
+      total_anlas: 0,
+      total_v5: 0,
+      total_legacy_images: 0,
+      total_upscales: 0,
+      total_vibes: 0,
+      total_text_gens: 0
+    });
+  }
+
+  rows.sort((a, b) => b.cycle_epoch - a.cycle_epoch);
+
+  return {
+    active_cycle_epoch: activeEpoch,
+    cycles: rows.map(r => ({
+      ...r,
+      is_active: activeEpoch !== null && r.cycle_epoch === activeEpoch
+    }))
   };
 }
 
@@ -203,73 +386,8 @@ router.use(verifyAdmin);
  */
 router.get('/cycles', async (req, res) => {
   try {
-    const activeEpoch = req.telemetry?.activeCycleEpoch ?? null;
-    const rows = await all(
-      `SELECT sp.cycle_epoch, sp.expires_at, sp.started_at,
-              COALESCE(SUM(pu.anlas_consumed), 0) as total_anlas,
-              COALESCE(SUM(pu.v5_high_gens + pu.v5_medium_gens), 0) as total_v5,
-              COALESCE(SUM(pu.legacy_image_gens), 0) as total_legacy_images,
-              COALESCE(SUM(pu.upscale_gens), 0) as total_upscales,
-              COALESCE(SUM(pu.vibe_encodes), 0) as total_vibes,
-              COALESCE(SUM(pu.text_gens), 0) as total_text_gens
-       FROM subscription_periods sp
-       LEFT JOIN period_usage pu ON pu.cycle_epoch = sp.cycle_epoch
-       GROUP BY sp.cycle_epoch
-       ORDER BY sp.cycle_epoch DESC`
-    );
-
-    const seenEpochs = new Set(rows.map(r => r.cycle_epoch));
-    const distinctUsageEpochs = await all('SELECT DISTINCT cycle_epoch FROM period_usage ORDER BY cycle_epoch DESC');
-    for (const row of distinctUsageEpochs) {
-      if (!seenEpochs.has(row.cycle_epoch)) {
-        const agg = await get(
-          `SELECT COALESCE(SUM(anlas_consumed), 0) as total_anlas,
-                  COALESCE(SUM(v5_high_gens + v5_medium_gens), 0) as total_v5,
-                  COALESCE(SUM(legacy_image_gens), 0) as total_legacy_images,
-                  COALESCE(SUM(upscale_gens), 0) as total_upscales,
-                  COALESCE(SUM(vibe_encodes), 0) as total_vibes,
-                  COALESCE(SUM(text_gens), 0) as total_text_gens
-           FROM period_usage WHERE cycle_epoch = ?`,
-          [row.cycle_epoch]
-        );
-        rows.push({
-          cycle_epoch: row.cycle_epoch,
-          expires_at: null,
-          started_at: row.cycle_epoch,
-          total_anlas: agg?.total_anlas || 0,
-          total_v5: agg?.total_v5 || 0,
-          total_legacy_images: agg?.total_legacy_images || 0,
-          total_upscales: agg?.total_upscales || 0,
-          total_vibes: agg?.total_vibes || 0,
-          total_text_gens: agg?.total_text_gens || 0
-        });
-        seenEpochs.add(row.cycle_epoch);
-      }
-    }
-
-    if (activeEpoch && !seenEpochs.has(activeEpoch)) {
-      rows.unshift({
-        cycle_epoch: activeEpoch,
-        expires_at: req.telemetry?.masterExpiresAt ?? null,
-        started_at: activeEpoch,
-        total_anlas: 0,
-        total_v5: 0,
-        total_legacy_images: 0,
-        total_upscales: 0,
-        total_vibes: 0,
-        total_text_gens: 0
-      });
-    }
-
-    rows.sort((a, b) => b.cycle_epoch - a.cycle_epoch);
-
-    res.json({
-      active_cycle_epoch: activeEpoch,
-      cycles: rows.map(r => ({
-        ...r,
-        is_active: activeEpoch !== null && r.cycle_epoch === activeEpoch
-      }))
-    });
+    const result = await listSubscriptionCycles(req);
+    res.json(result);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -285,6 +403,7 @@ router.get('/devices', async (req, res) => {
   try { 
     const users = await all('SELECT * FROM users');
     const devices = await all('SELECT * FROM devices');
+    const clusterWeights = await auditEngine.computeClusterV5Weights(req.telemetry?.nominalDailyCompute ?? null);
 
     const periodMap = new Map();
     if (cycleFilter.mode === 'all') {
@@ -316,9 +435,14 @@ router.get('/devices', async (req, res) => {
     for (const u of users) {
       const isLinked = !u.user_id.startsWith('b_');
       let meteredAllowance = null;
+      let meteredMaxAllowance = null;
+      let meteredNextRefillIn = null;
       const tierConfig = config.TIER_CONFIGS[u.priority_tier] || config.TIER_CONFIGS['Normal'];
       if (tierConfig && tierConfig.maxAllowance !== Infinity) {
         meteredAllowance = await auditEngine.getOrUpdateAllowance(u.user_id, u.priority_tier, false);
+        meteredMaxAllowance = tierConfig.maxAllowance;
+        const nextRefillAt = await auditEngine.getNextRefillTime(u.user_id, u.priority_tier);
+        meteredNextRefillIn = nextRefillAt ? Math.max(0, nextRefillAt - Date.now()) : 0;
       }
 
       const heldAnlas = queueManager.getHeldAnlasForUser(u.user_id);
@@ -329,6 +453,14 @@ router.get('/devices', async (req, res) => {
       const heldSurplusNcp = queueManager.getHeldNcpForUser(u.user_id, 'surplus');
       const v5Banked = Math.max(0, Math.trunc(u.v5_banked_balance || 0));
       const v5Available = Math.max(0, v5Banked - heldPersonalNcp);
+      const v5Shares = auditEngine.deriveUserV5QuotaShares({
+        priorityTier: u.priority_tier,
+        isApproved: clusterWeights.approvedUserIds.has(u.user_id),
+        isBanned: u.banned === 1,
+        nominalDailyNcp: clusterWeights.nominalDailyNcp,
+        totalWeight: clusterWeights.totalWeight,
+        config: clusterWeights.config
+      });
 
       const virtualAnlasBalance = isAnlasUnlimited
         ? null
@@ -370,7 +502,11 @@ router.get('/devices', async (req, res) => {
         priority_tier: u.priority_tier,
         approved: 0,
         banned: u.banned,
+        ban_reason: u.ban_reason || null,
+        precise_limit: tierConfig.preciseLimit === Infinity ? null : tierConfig.preciseLimit,
+        max_linked_devices: config.MAX_LINKED_DEVICES_PER_USER,
         anlas_consumed: u.anlas_consumed,
+        monthly_quota: isAnlasUnlimited ? null : tierConfig.monthlyAnlas,
         virtual_anlas_balance: virtualAnlasBalance,
         available_anlas_balance: availableAnlasBalance,
         held_anlas: heldAnlas,
@@ -379,6 +515,9 @@ router.get('/devices', async (req, res) => {
         last_anlas_reset_epoch: u.last_anlas_reset_epoch ?? null,
         v5_banked_balance: v5Banked,
         v5_available_balance: v5Available,
+        v5_daily_share_ncp: v5Shares.dailyShareNcp,
+        v5_max_bank_ncp: Number.isFinite(v5Shares.maxBankNcp) ? v5Shares.maxBankNcp : null,
+        v5_surplus_eligible: Boolean(tierConfig.v5SurplusEligible),
         v5_held_ncp: heldPersonalNcp + heldSurplusNcp,
         v5_held_personal_ncp: heldPersonalNcp,
         v5_held_surplus_ncp: heldSurplusNcp,
@@ -400,6 +539,8 @@ router.get('/devices', async (req, res) => {
         has_debug_intent: false,
         has_debug_authorized: false,
         metered_allowance: meteredAllowance,
+        metered_max_allowance: meteredMaxAllowance,
+        metered_next_refill_in: meteredNextRefillIn,
         devices: []
       };
     }
@@ -441,6 +582,239 @@ router.get('/devices', async (req, res) => {
     res.json(Object.values(groups));
   } catch (err) { 
     res.status(500).json({ error: err.message }); 
+  }
+});
+
+/**
+ * Returns a complete, dual-ledger personal telemetry and linked-device summary
+ * for a canonical principal (`discord_id` or `user_id`), supporting cycle-segregated
+ * history via `?cycle_epoch=`. Synchronizes lazy V5 accruals and Anlas resets for
+ * approved principals so Discord dashboards observe current balances.
+ */
+router.get('/user-summary', async (req, res) => {
+  const config = getConfig();
+  const rawId = (req.query?.user_id !== undefined && req.query.user_id !== '')
+    ? req.query.user_id
+    : req.query?.discord_id;
+
+  if (typeof rawId !== 'string' || rawId.trim().length === 0) {
+    return res.status(400).json({ error: 'Missing discord_id or user_id parameter.' });
+  }
+  const targetUserId = rawId.trim();
+  if (targetUserId.toLowerCase() === 'admin') {
+    return res.status(400).json({ error: 'Synthetic admin principal has no personal summary.' });
+  }
+
+  const cycleFilter = parseCycleFilterParam(req.query?.cycle_epoch, req.telemetry?.activeCycleEpoch ?? null);
+  if (!cycleFilter.ok) {
+    return res.status(400).json({ error: cycleFilter.error });
+  }
+
+  try {
+    let userRow = await get('SELECT * FROM users WHERE user_id = ?', [targetUserId]);
+    const devices = await all('SELECT * FROM devices WHERE user_id = ? ORDER BY ROWID ASC', [targetUserId]);
+
+    if (!userRow && devices.length === 0) {
+      return res.status(404).json({ error: 'User profile not found.' });
+    }
+
+    const hasApprovedDevice = devices.some(d => d.approved === 1);
+    const now = Date.now();
+
+    if (userRow && hasApprovedDevice) {
+      const skipColdBootReset = Boolean(
+        req.telemetry &&
+        req.telemetry.lastFetched === 0 &&
+        req.telemetry.activeCycleEpoch === null
+      );
+      if (!skipColdBootReset) {
+        await auditEngine.evaluateAnlasReset(targetUserId, {
+          now,
+          activeCycleEpoch: req.telemetry?.activeCycleEpoch ?? null,
+          isGracePeriod: req.telemetry?.isGracePeriod ?? false,
+          subscriptionActive: req.telemetry?.subscriptionActive ?? true
+        });
+      }
+      if (!req.telemetry || (req.telemetry.subscriptionActive !== false && !req.telemetry.masterTokenExpired)) {
+        await auditEngine.evaluateV5Accrual(targetUserId, {
+          now,
+          nominalDailyCompute: req.telemetry?.nominalDailyCompute ?? null
+        });
+      }
+      userRow = await get('SELECT * FROM users WHERE user_id = ?', [targetUserId]);
+    }
+
+    const effectiveTier = userRow?.priority_tier || 'Normal';
+    const tierConfig = config.TIER_CONFIGS[effectiveTier] || config.TIER_CONFIGS['Normal'];
+    const isAnlasUnlimited = tierConfig.monthlyAnlas === Infinity;
+
+    const heldAnlas = queueManager.getHeldAnlasForUser(targetUserId);
+    const balanceInfo = await auditEngine.calculateAvailableBalance(targetUserId, heldAnlas);
+    const virtualBalance = isAnlasUnlimited
+      ? null
+      : (balanceInfo ? balanceInfo.virtual_balance : Math.trunc(userRow?.virtual_anlas_balance || 0));
+    const availableBalance = isAnlasUnlimited
+      ? null
+      : (balanceInfo ? balanceInfo.available_balance : ((virtualBalance || 0) - heldAnlas));
+    const isInDebt = isAnlasUnlimited
+      ? false
+      : (balanceInfo ? balanceInfo.is_in_debt : ((virtualBalance || 0) < 0));
+
+    const v5Metrics = await auditEngine.computeV5QuotaMetrics(targetUserId, {
+      nominalDailyCompute: req.telemetry?.nominalDailyCompute ?? null
+    });
+    const heldPersonalNcp = queueManager.getHeldNcpForUser(targetUserId, 'personal');
+    const heldSurplusUserNcp = queueManager.getHeldNcpForUser(targetUserId, 'surplus');
+    const v5BankedNcp = Math.max(0, Math.trunc(userRow?.v5_banked_balance || 0));
+    const v5AvailableNcp = Math.max(0, v5BankedNcp - heldPersonalNcp);
+
+    const surplusState = queueManager.getSurplusPool();
+    const surplusAvailableNcp = queueManager.getAvailableSurplusNcp();
+
+    let sessionInfo = null;
+    if (tierConfig && tierConfig.maxAllowance !== Infinity) {
+      const allowance = await auditEngine.getOrUpdateAllowance(targetUserId, effectiveTier, false);
+      const nextRefillAt = await auditEngine.getNextRefillTime(targetUserId, effectiveTier);
+      sessionInfo = {
+        allowance,
+        max: tierConfig.maxAllowance,
+        next_refill_in: nextRefillAt ? Math.max(0, nextRefillAt - now) : 0
+      };
+    }
+
+    let pRow = null;
+    if (cycleFilter.mode === 'all') {
+      pRow = await get(
+        `SELECT SUM(anlas_consumed) as anlas_consumed,
+                SUM(v5_high_gens) as v5_high_gens,
+                SUM(v5_medium_gens) as v5_medium_gens,
+                SUM(legacy_image_gens) as legacy_image_gens,
+                SUM(vibe_encodes) as vibe_encodes,
+                SUM(upscale_gens) as upscale_gens,
+                SUM(text_gens) as text_gens
+         FROM period_usage WHERE user_id = ?`,
+        [targetUserId]
+      );
+    } else {
+      pRow = await get(
+        `SELECT anlas_consumed, v5_high_gens, v5_medium_gens,
+                legacy_image_gens, vibe_encodes, upscale_gens, text_gens
+         FROM period_usage
+         WHERE cycle_epoch = ? AND user_id = ?`,
+        [cycleFilter.cycleEpoch, targetUserId]
+      );
+    }
+
+    const matchesSelectedEpoch = cycleFilter.isActiveCycle && (
+      cycleFilter.cycleEpoch === 0 ||
+      userRow?.subscription_period_start_epoch === cycleFilter.cycleEpoch
+    );
+    const userPeriodAnlas = matchesSelectedEpoch ? (userRow?.subscription_period_anlas || 0) : 0;
+    const userPeriodV5 = matchesSelectedEpoch ? (userRow?.subscription_period_v5 || 0) : 0;
+
+    const pV5High = pRow?.v5_high_gens || 0;
+    const pV5Med = pRow?.v5_medium_gens || 0;
+    const pLegacy = pRow?.legacy_image_gens || 0;
+    const pVibe = pRow?.vibe_encodes || 0;
+    const pUpscale = pRow?.upscale_gens || 0;
+    const pText = pRow?.text_gens || 0;
+
+    const periodAnlas = pRow
+      ? Math.max(pRow.anlas_consumed || 0, userPeriodAnlas)
+      : userPeriodAnlas;
+    const periodV5 = pRow
+      ? Math.max(pV5High + pV5Med, userPeriodV5)
+      : userPeriodV5;
+    const periodImages = periodV5 + pLegacy + pUpscale;
+
+    const masterTokenRow = await get("SELECT value FROM config WHERE key = 'master_token'");
+    const hasMasterToken = Boolean(masterTokenRow && typeof masterTokenRow.value === 'string' && masterTokenRow.value.trim().length > 0);
+    const telemetryView = buildAdminTelemetryView(req, config, now).view;
+    const cyclesInfo = await listSubscriptionCycles(req);
+
+    const mappedDevices = devices.map(d => {
+      const lastActive = queueManager.getLastActive(d.browser_id) || d.last_active_at || 0;
+      const isOnline = queueManager.isDeviceOnline(d.browser_id);
+      const debugInfo = queueManager.getDebugTargetInfo(d.browser_id);
+      return {
+        browser_id: d.browser_id,
+        label: d.label,
+        approved: d.approved,
+        banned: userRow?.banned || d.banned || 0,
+        priority_tier: effectiveTier,
+        anlas_consumed: userRow?.anlas_consumed ?? d.anlas_consumed ?? 0,
+        total_requests: d.total_requests || 0,
+        last_active_at: lastActive,
+        is_online: isOnline,
+        debug_intent: debugInfo.has_intent,
+        debug_authorized: debugInfo.is_authorized,
+        debug_expires_in_ms: debugInfo.expires_in_ms
+      };
+    });
+
+    const isLinked = !targetUserId.startsWith('b_');
+
+    res.json({
+      user_id: targetUserId,
+      discord_id: isLinked ? targetUserId : null,
+      discord_username: userRow?.discord_username || null,
+      priority_tier: effectiveTier,
+      approved: hasApprovedDevice ? 1 : 0,
+      banned: userRow?.banned || 0,
+      ban_reason: userRow?.ban_reason || null,
+      precise_limit: tierConfig.preciseLimit === Infinity ? null : tierConfig.preciseLimit,
+      max_linked_devices: config.MAX_LINKED_DEVICES_PER_USER,
+      is_online: mappedDevices.some(d => d.is_online),
+      selected_cycle_epoch: cycleFilter.mode === 'all' ? 'all' : cycleFilter.cycleEpoch,
+      cycles: cyclesInfo.cycles,
+      anlas: {
+        virtual_balance: virtualBalance,
+        available_balance: availableBalance,
+        held: heldAnlas,
+        monthly_quota: isAnlasUnlimited ? null : tierConfig.monthlyAnlas,
+        is_unlimited: isAnlasUnlimited,
+        is_in_debt: isInDebt,
+        last_reset_epoch: userRow?.last_anlas_reset_epoch ?? null,
+        subscription_period_consumed: periodAnlas,
+        lifetime_consumed: userRow?.anlas_consumed || 0
+      },
+      v5: {
+        banked_ncp: v5BankedNcp,
+        available_ncp: v5AvailableNcp,
+        held_ncp: heldPersonalNcp + heldSurplusUserNcp,
+        held_personal_ncp: heldPersonalNcp,
+        held_surplus_ncp: heldSurplusUserNcp,
+        daily_share_ncp: v5Metrics ? v5Metrics.daily_share_ncp : 0,
+        max_bank_ncp: (v5Metrics && Number.isFinite(v5Metrics.max_bank_ncp)) ? v5Metrics.max_bank_ncp : null,
+        daily_consumed: userRow?.v5_daily_consumed || 0,
+        last_accrual_epoch: userRow?.v5_last_accrual_epoch ?? null,
+        subscription_period_consumed: periodV5,
+        surplus_pool_ncp: surplusState.pool,
+        surplus_available_ncp: surplusAvailableNcp,
+        surplus_eligible: Boolean(tierConfig.v5SurplusEligible),
+        surplus_last_accrual_epoch: surplusState.lastAccrual,
+        is_unlimited: false
+      },
+      session: sessionInfo,
+      subscription_period: {
+        cycle_epoch: cycleFilter.mode === 'all' ? 'all' : cycleFilter.cycleEpoch,
+        anlas_consumed: periodAnlas,
+        v5_consumed: periodV5,
+        v5_high_gens: pV5High,
+        v5_medium_gens: pV5Med,
+        legacy_image_gens: pLegacy,
+        vibe_encodes: pVibe,
+        upscale_gens: pUpscale,
+        text_gens: pText,
+        total_images: periodImages,
+        total_requests: periodImages + pVibe + pText
+      },
+      has_master_token: hasMasterToken,
+      telemetry: telemetryView,
+      devices: mappedDevices
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
   }
 });
 
@@ -888,6 +1262,37 @@ router.post('/update-token', async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+/**
+ * Forces an on-demand upstream telemetry sync without modifying the stored master_token.
+ */
+router.post('/refresh-telemetry', async (req, res) => {
+  const config = getConfig();
+  if (!req.telemetry || typeof req.telemetry.refresh !== 'function') {
+    return res.status(503).json({ error: 'Telemetry service unavailable.' });
+  }
+
+  try {
+    const masterTokenRow = await get("SELECT value FROM config WHERE key = 'master_token'");
+    const hasMasterToken = Boolean(masterTokenRow && typeof masterTokenRow.value === 'string' && masterTokenRow.value.trim().length > 0);
+    if (!hasMasterToken) {
+      return res.status(400).json({ error: 'No master_token configured in database yet.' });
+    }
+
+    await req.telemetry.refresh();
+    const { view } = buildAdminTelemetryView(req, config, Date.now());
+    res.json({
+      success: true,
+      has_master_token: true,
+      telemetry: view
+    });
+  } catch (err) {
+    if (req.telemetry.masterTokenExpired) {
+      return res.status(502).json({ error: 'Upstream NovelAI rejected master_token with HTTP 401.' });
+    }
+    res.status(502).json({ error: err.message });
+  }
+});
+
 router.post('/link', async (req, res) => {
   const config = getConfig();
   const body = (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) ? req.body : {};
@@ -1022,9 +1427,31 @@ router.get('/global-stats', async (req, res) => {
     const linkedUsersCount = await get("SELECT COUNT(*) as count FROM users WHERE user_id NOT LIKE 'b_%'");
     const totalAnlas = await get('SELECT SUM(anlas_consumed) as sum FROM users');
     const totalRequests = await get('SELECT SUM(total_requests) as sum FROM devices');
+    const allTimeImagesRow = await get(
+      'SELECT COALESCE(SUM(v5_high_gens + v5_medium_gens + legacy_image_gens + upscale_gens), 0) as total FROM period_usage'
+    );
 
-    const allUsers = await all('SELECT user_id, discord_username, anlas_consumed, subscription_period_anlas, subscription_period_v5, subscription_period_start_epoch FROM users');
+    const masterTokenRow = await get("SELECT value FROM config WHERE key = 'master_token'");
+    const hasMasterToken = Boolean(masterTokenRow && typeof masterTokenRow.value === 'string' && masterTokenRow.value.trim().length > 0);
+
+    const allDevices = await all('SELECT browser_id, user_id, approved, banned FROM devices');
+    const allUsers = await all('SELECT user_id, discord_username, banned, anlas_consumed, subscription_period_anlas, subscription_period_v5, subscription_period_start_epoch FROM users');
     const userNameMap = new Map(allUsers.map(u => [u.user_id, u.discord_username]));
+    const userBanMap = new Map(allUsers.map(u => [u.user_id, u.banned === 1]));
+
+    const onlineUserIds = new Set();
+    let onlineDevicesCount = 0;
+    let pendingDevicesCount = 0;
+    for (const dev of allDevices) {
+      if (queueManager.isDeviceOnline(dev.browser_id)) {
+        onlineDevicesCount += 1;
+        onlineUserIds.add(dev.user_id || dev.browser_id);
+      }
+      const isBanned = dev.banned === 1 || userBanMap.get(dev.user_id) === true;
+      if (dev.approved === 0 && !isBanned) {
+        pendingDevicesCount += 1;
+      }
+    }
 
     let periodAggregates = {
       period_anlas: 0,
@@ -1169,34 +1596,26 @@ router.get('/global-stats', async (req, res) => {
     const surplusState = queueManager.getSurplusPool();
     const surplusHeld = queueManager.getHeldSurplusNcp();
     const surplusAvailable = queueManager.getAvailableSurplusNcp();
+    const { view: telemetryView } = buildAdminTelemetryView(req, config, Date.now());
 
-    const telemetrySnap = (req.telemetry && typeof req.telemetry.getProjectionSnapshot === 'function')
-      ? req.telemetry.getProjectionSnapshot(Date.now())
-      : {
-        percent: req.telemetry?.percent ?? 100,
-        rawProjected: req.telemetry?.rawPercent ?? (req.telemetry?.percent ?? 100),
-        isNegative: req.telemetry?.isNegative ?? false,
-        lastFetched: req.telemetry?.lastFetched ?? 0,
-        isHardLocked: req.telemetry?.isHardLocked ?? false,
-        masterTokenExpired: req.telemetry?.masterTokenExpired ?? false,
-        nominalDailyCompute: req.telemetry?.nominalDailyCompute ?? config.NOMINAL_DAILY_V5_COMPUTE,
-        timeUntilNextPercent: req.telemetry?.timeUntilNextPercent ?? null,
-        activePeriodSeconds: req.telemetry?.activePeriodSeconds ?? ((86400 * 17.28) / config.NOMINAL_DAILY_V5_COMPUTE),
-        subscriptionActive: req.telemetry?.subscriptionActive ?? true,
-        isGracePeriod: req.telemetry?.isGracePeriod ?? false,
-        masterExpiresAt: req.telemetry?.masterExpiresAt ?? null,
-        activeCycleEpoch: req.telemetry?.activeCycleEpoch ?? null,
-        masterAnlas: req.telemetry?.masterAnlas ?? null
-      };
+    const queueArray = Array.isArray(queueManager.queue) ? queueManager.queue : [];
+    const queueProcessing = queueArray.filter(t => t.status === 'processing').length;
+    const queuePending = queueArray.filter(t => t.status === 'pending').length;
+    const activeTextLocks = queueManager.activeTextLocks ? queueManager.activeTextLocks.size : 0;
 
-    const isColdOrExpired = telemetrySnap.lastFetched === 0;
+    const periodImages = periodAggregates.period_v5 + periodAggregates.period_legacy_images + periodAggregates.period_upscales;
 
     res.json({
       selected_cycle_epoch: cycleFilter.mode === 'all' ? 'all' : cycleFilter.cycleEpoch,
+      has_master_token: hasMasterToken,
       total_devices: devicesCount.count,
       linked_users: linkedUsersCount.count,
+      online_users_count: onlineUserIds.size,
+      online_devices_count: onlineDevicesCount,
+      pending_devices_count: pendingDevicesCount,
       total_anlas_consumed: totalAnlas.sum || 0,
       total_requests: totalRequests.sum || 0,
+      total_images_generated: allTimeImagesRow?.total || 0,
       top_anlas_consumers: topAnlas,
       top_request_makers: topRequests,
       banned_count: bannedCount.count,
@@ -1208,6 +1627,7 @@ router.get('/global-stats', async (req, res) => {
       total_subscription_period_legacy_images: periodAggregates.period_legacy_images,
       total_subscription_period_vibes: periodAggregates.period_vibes,
       total_subscription_period_upscales: periodAggregates.period_upscales,
+      total_subscription_period_images: periodImages,
       total_subscription_period_text_gens: periodAggregates.period_text_gens,
       total_virtual_anlas_balance: ledgerAggregates?.positive_virtual_anlas || 0,
       total_anlas_debt: ledgerAggregates?.total_anlas_debt || 0,
@@ -1217,26 +1637,109 @@ router.get('/global-stats', async (req, res) => {
       v5_surplus_held: surplusHeld,
       v5_surplus_available: surplusAvailable,
       v5_surplus_last_accrual: surplusState.lastAccrual,
-      telemetry: {
-        master_v5_percent: isColdOrExpired ? null : telemetrySnap.percent,
-        master_v5_raw_percent: isColdOrExpired ? null : telemetrySnap.rawProjected,
-        master_v5_is_negative: isColdOrExpired ? false : telemetrySnap.isNegative,
-        is_hard_locked: telemetrySnap.isHardLocked,
-        master_token_expired: Boolean(telemetrySnap.masterTokenExpired),
-        time_until_next_percent: isColdOrExpired ? null : telemetrySnap.timeUntilNextPercent,
-        active_period_seconds: telemetrySnap.activePeriodSeconds,
-        nominal_daily_compute: telemetrySnap.nominalDailyCompute,
-        last_fetched_at: telemetrySnap.lastFetched,
-        subscription_active: telemetrySnap.masterTokenExpired ? false : (isColdOrExpired ? null : telemetrySnap.subscriptionActive),
-        is_grace_period: isColdOrExpired ? false : telemetrySnap.isGracePeriod,
-        master_expires_at: telemetrySnap.masterExpiresAt,
-        active_cycle_epoch: telemetrySnap.activeCycleEpoch,
-        master_anlas: telemetrySnap.masterAnlas
-      }
+      queue: {
+        length: queueArray.length,
+        processing: queueProcessing,
+        pending: queuePending,
+        active_text_locks: activeTextLocks
+      },
+      telemetry: telemetryView
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
+});
+
+/**
+ * Live Queue & Channel Lock Telemetry Endpoint.
+ * Exposes current Channel A queue entries, Channel B active locks, and diagnostic targets.
+ */
+router.get('/queue', (req, res) => {
+  const now = Date.now();
+  const queueList = Array.isArray(queueManager.queue) ? queueManager.queue : [];
+  const channelA = queueList.map((t, idx) => ({
+    position: idx + 1,
+    req_id: t.req_id,
+    browser_id: t.browser_id,
+    user_id: t.user_id,
+    discord_id: t.discord_id || null,
+    priority_tier: t.priority_tier,
+    status: t.status,
+    effective_priority: t.effective_priority || 0,
+    has_burst_boost: Boolean(t.has_burst_boost),
+    wait_ms: Math.max(0, now - (t.timestamp || now)),
+    processing_ms: t.started_processing_at ? Math.max(0, now - t.started_processing_at) : 0,
+    held_cost: t.held_cost || 0,
+    held_ncp: t.held_ncp || 0,
+    held_ncp_source: t.held_ncp_source || null
+  }));
+
+  const channelB = [];
+  if (queueManager.activeTextLocks && typeof queueManager.activeTextLocks.entries === 'function') {
+    for (const [reqId, lock] of queueManager.activeTextLocks.entries()) {
+      const ts = (lock && typeof lock === 'object') ? lock.timestamp : lock;
+      channelB.push({
+        req_id: reqId,
+        user_id: (lock && typeof lock === 'object') ? (lock.user_id || null) : null,
+        held_cost: (lock && typeof lock === 'object') ? (lock.held_cost || 0) : 0,
+        elapsed_ms: Math.max(0, now - (ts || now))
+      });
+    }
+  }
+
+  res.json({
+    channel_a: channelA,
+    channel_b: channelB,
+    active_debug_targets: queueManager.getDebugTargets()
+  });
+});
+
+/**
+ * Forcefully evicts a specific request ID or principal/browser from Channel A and Channel B locks.
+ */
+router.post('/queue/evict', (req, res) => {
+  const body = (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) ? req.body : {};
+  const { req_id, browser_id, discord_id, user_id } = body;
+
+  if (
+    !isOptionalNonEmptyString(req_id) ||
+    !isOptionalNonEmptyString(browser_id) ||
+    !isOptionalNonEmptyString(discord_id) ||
+    !isOptionalNonEmptyString(user_id)
+  ) {
+    return res.status(400).json({ error: 'Invalid queue eviction parameter.' });
+  }
+
+  const cleanReqId = req_id ? req_id.trim() : null;
+  const cleanBrowserId = browser_id ? browser_id.trim() : null;
+  const cleanDiscordId = discord_id ? discord_id.trim() : null;
+  const cleanUserId = user_id ? user_id.trim() : null;
+
+  if (!cleanReqId && !cleanBrowserId && !cleanDiscordId && !cleanUserId) {
+    return res.status(400).json({ error: 'Must specify req_id, browser_id, discord_id, or user_id.' });
+  }
+
+  let evictedCount = 0;
+
+  if (cleanReqId) {
+    const task = (queueManager.queue || []).find(t => t.req_id === cleanReqId);
+    if (task && queueManager.complete(cleanReqId, task.browser_id)) {
+      evictedCount += 1;
+    }
+    if (queueManager.releaseTextSlot(cleanReqId)) {
+      evictedCount += 1;
+    }
+  }
+
+  if (cleanBrowserId || cleanDiscordId || cleanUserId) {
+    evictedCount += queueManager.evict({
+      browser_id: cleanBrowserId,
+      discord_id: cleanDiscordId,
+      user_id: cleanUserId
+    });
+  }
+
+  res.json({ success: true, evicted_count: evictedCount });
 });
 
 /**

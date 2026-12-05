@@ -12,7 +12,8 @@
  * Medium / 1.75, `usageNegative` Opus lightweight bonus guard, and `/ai/upscale` 1..4 Anlas
  * binary-header dimension pricing) + in-memory holds + V5 NCP verification, and Stage 9
  * Point-of-No-Return (PoNR) SQLite + `period_usage` settlement strictly on upstream HTTP 200 OK
- * via serialized Bucket 2 persistence (`req.telemetry.persistSurplusPool`).
+ * via serialized Bucket 2 persistence (`req.telemetry.persistSurplusPool`) and live master Anlas
+ * cache decrement (`req.telemetry.recordAnlasSpend`).
  * Sanitizes `/user/subscription` responses via an explicit allow-list (supporting compressed
  * upstream responses via zlib) for non-Admin principals so master Anlas balances and payment
  * processor metadata never leak to guest browsers, evaluating billing-cycle Anlas resets
@@ -2027,6 +2028,9 @@ router.all('/:subdomain/{*splat}', async (req, res) => {
           if (isVibeEncode) {
             const vibeLock = textGenLockId ? queueManager.getTextLock(textGenLockId) : null;
             if (upstreamRes.statusCode === 200) {
+              if (req.telemetry && typeof req.telemetry.recordAnlasSpend === 'function') {
+                req.telemetry.recordAnlasSpend(VIBE_ENCODE_ANLAS_COST);
+              }
               upstreamRes.pause();
               await withUserAnlasAuthLock(device.user_id, async () => {
                 try {
@@ -2057,6 +2061,9 @@ router.all('/:subdomain/{*splat}', async (req, res) => {
           } else if (isUpscale) {
             if (upstreamRes.statusCode === 200) {
               const settledAnlas = cAuth;
+              if (settledAnlas > 0 && req.telemetry && typeof req.telemetry.recordAnlasSpend === 'function') {
+                req.telemetry.recordAnlasSpend(settledAnlas);
+              }
               upstreamRes.pause();
               await withUserAnlasAuthLock(device.user_id, async () => {
                 try {
@@ -2118,6 +2125,9 @@ router.all('/:subdomain/{*splat}', async (req, res) => {
               }
               if (bodyIsV5 && req.telemetry && typeof req.telemetry.recordDispatch === 'function') {
                 req.telemetry.recordDispatch(extractedParams ? extractedParams.model : null, isVerifiedBasePaid);
+              }
+              if (settledAnlas > 0 && req.telemetry && typeof req.telemetry.recordAnlasSpend === 'function') {
+                req.telemetry.recordAnlasSpend(settledAnlas);
               }
 
               upstreamRes.pause();

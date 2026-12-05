@@ -1038,6 +1038,132 @@ async function evaluateAnlasReset(userId, optionsOrNow = Date.now()) {
 }
 
 /**
+ * Pure read-only evaluator computing proportional V5 cluster weights, daily share NCP,
+ * and bank cap NCP for a cluster and/or specific principal without mutating SQLite.
+ *
+ * @param {number|null} [nominalDailyCompute=null] - Optional validated C_base High-equivalent image rate.
+ * @returns {Promise<{nominalDailyNcp: number, totalWeight: number, approvedUserIds: Set<string>, config: object}>}
+ */
+async function computeClusterV5Weights(nominalDailyCompute = null) {
+  if (nominalDailyCompute !== null) {
+    if (typeof nominalDailyCompute !== 'number' || !Number.isFinite(nominalDailyCompute) || nominalDailyCompute <= 0) {
+      throw new Error('[Audit Error] nominalDailyCompute must be a positive finite number or null.');
+    }
+  }
+
+  const config = getConfig();
+  const cBase = nominalDailyCompute !== null
+    ? Math.max(V5_DAILY_COMPUTE_MIN, Math.min(V5_DAILY_COMPUTE_MAX, nominalDailyCompute))
+    : config.NOMINAL_DAILY_V5_COMPUTE;
+  const nominalDailyNcp = Math.floor(cBase * V5_HIGH_NCP_COST);
+
+  // Aggregate W_all across distinct canonical users who are unbanned and hold >=1 approved device
+  const approvedUsers = await all(
+    `SELECT u.user_id, u.priority_tier
+     FROM users u
+     WHERE u.banned = 0
+       AND EXISTS (SELECT 1 FROM devices d WHERE d.user_id = u.user_id AND d.approved = 1)`
+  );
+
+  let totalWeight = 0;
+  let hasApprovedAdmin = false;
+  const approvedUserIds = new Set();
+
+  for (const row of approvedUsers) {
+    const rowTier = config.TIER_CONFIGS[row.priority_tier] || config.TIER_CONFIGS['Normal'];
+    const w = Number.isInteger(rowTier.v5Weight) && rowTier.v5Weight > 0 ? rowTier.v5Weight : 0;
+    totalWeight += w;
+    approvedUserIds.add(row.user_id);
+    if (row.priority_tier === 'Admin') {
+      hasApprovedAdmin = true;
+    }
+  }
+
+  // Account for the cluster Admin operator (ADMIN_SECRET_KEY) when no approved Admin-tier
+  // record exists in SQLite so a single non-Admin guest cannot absorb 100% of daily capacity.
+  if (approvedUsers.length > 0 && !hasApprovedAdmin) {
+    const adminTier = config.TIER_CONFIGS['Admin'];
+    const adminWeight = (adminTier && Number.isInteger(adminTier.v5Weight) && adminTier.v5Weight > 0)
+      ? adminTier.v5Weight
+      : 0;
+    totalWeight += adminWeight;
+  }
+
+  return {
+    nominalDailyNcp,
+    totalWeight,
+    approvedUserIds,
+    config
+  };
+}
+
+/**
+ * Pure read-only derivation of a single principal's V5 daily NCP share and maximum bank ceiling
+ * given precomputed cluster weights.
+ *
+ * @param {object} params - Principal and cluster weight inputs.
+ * @returns {{userWeight: number, dailyShareNcp: number, maxBankNcp: number}}
+ */
+function deriveUserV5QuotaShares({ priorityTier, isApproved, isBanned, nominalDailyNcp, totalWeight, config }) {
+  if (isBanned || !isApproved) {
+    return { userWeight: 0, dailyShareNcp: 0, maxBankNcp: 0 };
+  }
+  const tierConfig = config.TIER_CONFIGS[priorityTier] || config.TIER_CONFIGS['Normal'];
+  const userWeight = (Number.isInteger(tierConfig.v5Weight) && tierConfig.v5Weight > 0)
+    ? tierConfig.v5Weight
+    : 0;
+  const maxBankDays = tierConfig.v5MaxBankDays ?? 0;
+
+  let dailyShareNcp = 0;
+  if (userWeight > 0 && totalWeight > 0) {
+    dailyShareNcp = Math.floor(nominalDailyNcp * (userWeight / totalWeight));
+  }
+
+  const maxBankNcp = maxBankDays === Infinity
+    ? Infinity
+    : dailyShareNcp * Math.max(0, Math.trunc(maxBankDays));
+
+  return { userWeight, dailyShareNcp, maxBankNcp };
+}
+
+/**
+ * Read-only helper returning a user's current V5 daily share and maximum rollover bank in NCP.
+ *
+ * @param {string} userId - Canonical Security Principal identifier.
+ * @param {object} [options={}] - Optional compute rate overrides.
+ * @returns {Promise<{daily_share_ncp: number, max_bank_ncp: number, total_cluster_weight: number}|null>}
+ */
+async function computeV5QuotaMetrics(userId, options = {}) {
+  assertNonEmptyString(userId, 'userId');
+  if (userId === 'admin') {
+    return {
+      daily_share_ncp: Infinity,
+      max_bank_ncp: Infinity,
+      total_cluster_weight: 0
+    };
+  }
+  const user = await get('SELECT user_id, priority_tier, banned FROM users WHERE user_id = ?', [userId]);
+  if (!user) return null;
+
+  const { nominalDailyCompute = null } = options || {};
+  const cluster = await computeClusterV5Weights(nominalDailyCompute);
+  const shares = deriveUserV5QuotaShares({
+    priorityTier: user.priority_tier,
+    isApproved: cluster.approvedUserIds.has(user.user_id),
+    isBanned: user.banned === 1,
+    nominalDailyNcp: cluster.nominalDailyNcp,
+    totalWeight: cluster.totalWeight,
+    config: cluster.config
+  });
+
+  return {
+    daily_share_ncp: shares.dailyShareNcp,
+    max_bank_ncp: shares.maxBankNcp,
+    total_cluster_weight: cluster.totalWeight
+  };
+}
+
+/**
  * Lazily accrues daily V5 Normalized Compute Points (NCP) for Bucket 1 (Personal Rollover Bank).
  * Evaluates proportional cluster weights strictly across distinct, unbanned, approved canonical
  * users (1 weight per user_id regardless of linked device count), includes the cluster Admin
@@ -1091,50 +1217,13 @@ async function evaluateV5Accrual(userId, options = {}) {
     );
     if (!user) return null;
 
-    const config = getConfig();
-    const tierConfig = config.TIER_CONFIGS[user.priority_tier] || config.TIER_CONFIGS['Normal'];
     const currentBanked = Math.max(0, Math.trunc(user.v5_banked_balance || 0));
     const currentDailyConsumed = Math.max(0, Math.trunc(user.v5_daily_consumed || 0));
     const lastAccrual = user.v5_last_accrual_epoch;
 
-    // Determine nominal daily cluster compute in integer NCP
-    const cBase = nominalDailyCompute !== null
-      ? Math.max(V5_DAILY_COMPUTE_MIN, Math.min(V5_DAILY_COMPUTE_MAX, nominalDailyCompute))
-      : config.NOMINAL_DAILY_V5_COMPUTE;
-    const nominalDailyNcp = Math.floor(cBase * V5_HIGH_NCP_COST);
-
-    // Aggregate W_all across distinct canonical users who are unbanned and hold >=1 approved device
-    const approvedUsers = await all(
-      `SELECT u.user_id, u.priority_tier
-       FROM users u
-       WHERE u.banned = 0
-         AND EXISTS (SELECT 1 FROM devices d WHERE d.user_id = u.user_id AND d.approved = 1)`
-    );
-
-    let totalWeight = 0;
-    let isTargetApproved = false;
-    let hasApprovedAdmin = false;
-    for (const row of approvedUsers) {
-      const rowTier = config.TIER_CONFIGS[row.priority_tier] || config.TIER_CONFIGS['Normal'];
-      const w = Number.isInteger(rowTier.v5Weight) && rowTier.v5Weight > 0 ? rowTier.v5Weight : 0;
-      totalWeight += w;
-      if (row.priority_tier === 'Admin') {
-        hasApprovedAdmin = true;
-      }
-      if (row.user_id === user.user_id) {
-        isTargetApproved = true;
-      }
-    }
-
-    // Account for the cluster Admin operator (ADMIN_SECRET_KEY) when no approved Admin-tier
-    // record exists in SQLite so a single non-Admin guest cannot absorb 100% of daily capacity.
-    if (approvedUsers.length > 0 && !hasApprovedAdmin) {
-      const adminTier = config.TIER_CONFIGS['Admin'];
-      const adminWeight = (adminTier && Number.isInteger(adminTier.v5Weight) && adminTier.v5Weight > 0)
-        ? adminTier.v5Weight
-        : 0;
-      totalWeight += adminWeight;
-    }
+    const cluster = await computeClusterV5Weights(nominalDailyCompute);
+    const totalWeight = cluster.totalWeight;
+    const isTargetApproved = cluster.approvedUserIds.has(user.user_id);
 
     // Preserve existing bank and epoch untouched when principal is banned or has zero approved devices
     if (user.banned === 1 || !isTargetApproved) {
@@ -1150,19 +1239,14 @@ async function evaluateV5Accrual(userId, options = {}) {
       };
     }
 
-    const userWeight = (Number.isInteger(tierConfig.v5Weight) && tierConfig.v5Weight > 0)
-      ? tierConfig.v5Weight
-      : 0;
-    const maxBankDays = tierConfig.v5MaxBankDays ?? 0;
-
-    let dailyShareNcp = 0;
-    if (userWeight > 0 && totalWeight > 0) {
-      dailyShareNcp = Math.floor(nominalDailyNcp * (userWeight / totalWeight));
-    }
-
-    const maxBankNcp = maxBankDays === Infinity
-      ? Infinity
-      : dailyShareNcp * Math.max(0, Math.trunc(maxBankDays));
+    const { userWeight, dailyShareNcp, maxBankNcp } = deriveUserV5QuotaShares({
+      priorityTier: user.priority_tier,
+      isApproved: isTargetApproved,
+      isBanned: user.banned === 1,
+      nominalDailyNcp: cluster.nominalDailyNcp,
+      totalWeight,
+      config: cluster.config
+    });
 
     // Clamp stale over-allocated balances immediately (e.g., tier downgrade or cluster weight increase)
     let effectiveBanked = currentBanked;
@@ -2825,6 +2909,9 @@ module.exports = {
   calculateUpscaleAnlasCost,
   calculateAvailableBalance,
   evaluateAnlasReset,
+  computeClusterV5Weights,
+  deriveUserV5QuotaShares,
+  computeV5QuotaMetrics,
   evaluateV5Accrual,
   authorizeAnlasSpend,
   commitAnlasDebit,
