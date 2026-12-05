@@ -13,7 +13,8 @@
  * - Cold-to-warm V5 personal reserve seeding (`seedApprovedUserV5Ledgers`) for pre-existing
  *   approved principals so offline users do not lose multi-day rollover days post-deploy
  * - Authoritative master subscription billing-cycle tracking (active, tier, expiresAt,
- *   isGracePeriod, trainingStepsLeft) with SQLite config + `subscription_periods` persistence
+ *   isGracePeriod, trainingStepsLeft, ISO/Unix parsing, and manual advanceCycle override)
+ *   with SQLite config + `subscription_periods` persistence
  * - Explicit master_token_expired clearing of stale cached capacity on upstream 401
  * - Bucket 2 surplus pool hydration, clamped [0, 100] telemetry injection, and unified
  *   retry-safe SQLite persistence across 24h sweeps and PoNR deductions
@@ -102,6 +103,35 @@ function parsePersistedConfigInt(raw) {
     }
   }
   return 0;
+}
+
+/**
+ * Parses a subscription expiration timestamp from either Unix seconds, Unix milliseconds,
+ * or an ISO-8601 date string into whole Unix seconds.
+ *
+ * @param {*} candidate - Upstream `expiresAt` or `next_billing_at` candidate.
+ * @returns {number|null} Positive Unix timestamp in seconds, or null if absent/invalid.
+ */
+function parseExpiresTimestampSeconds(candidate) {
+  if (typeof candidate === 'number' && Number.isFinite(candidate) && candidate > 0) {
+    return candidate > 1e12 ? Math.floor(candidate / 1000) : Math.floor(candidate);
+  }
+  if (typeof candidate === 'string') {
+    const trimmed = candidate.trim();
+    if (!trimmed) return null;
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const num = Number(trimmed);
+      if (Number.isFinite(num) && num > 0) {
+        return num > 1e12 ? Math.floor(num / 1000) : Math.floor(num);
+      }
+      return null;
+    }
+    const parsedMs = Date.parse(trimmed);
+    if (Number.isFinite(parsedMs) && parsedMs > 0) {
+      return Math.floor(parsedMs / 1000);
+    }
+  }
+  return null;
 }
 
 const initialNominal = getFallbackNominalMetrics(bootConfig);
@@ -429,6 +459,31 @@ async function flushPendingCyclePersist() {
 }
 
 /**
+ * Explicitly advances the active billing cycle epoch in RAM and schedules SQLite persistence.
+ * Allows operators to force a clean billing-cycle rollover when NovelAI's upstream `expiresAt`
+ * does not meet the automatic 15-day delta heuristic.
+ *
+ * @param {number} [now=Date.now()] - Epoch timestamp in ms.
+ * @returns {{masterLastPaidExpiresAt: number, activeCycleEpoch: number, persistPromise: Promise<boolean>}}
+ */
+function advanceSubscriptionCycle(now = Date.now()) {
+  const safeNow = (typeof now === 'number' && Number.isFinite(now) && now > 0) ? Math.trunc(now) : Date.now();
+  master_anlas_cycle_epoch = Math.max(master_anlas_cycle_epoch + 1, safeNow);
+  if (master_expires_at !== null && master_expires_at > 0) {
+    master_last_paid_expires_at = master_expires_at;
+  }
+  console.log(
+    `[GuildWeave Subscription] Manually advanced billing cycle. CycleEpoch: ${master_anlas_cycle_epoch}, AnchorExpiresAt: ${master_last_paid_expires_at}`
+  );
+  const persistPromise = persistSubscriptionCycleState(master_last_paid_expires_at, master_anlas_cycle_epoch);
+  return {
+    masterLastPaidExpiresAt: master_last_paid_expires_at,
+    activeCycleEpoch: master_anlas_cycle_epoch,
+    persistPromise
+  };
+}
+
+/**
  * Applies a validated `/user/subscription` payload to the RAM telemetry registry,
  * normalizing `timeUntilNextPercent`, handling `isNegative` overdrafts with symmetric
  * [-100, 100] sanity bounds, tracking `active`/`tier`/`isGracePeriod`/`trainingStepsLeft`,
@@ -487,15 +542,10 @@ function applyUsageTelemetry(payload, config = getRuntimeConfig(), now = Date.no
 
   const nextGracePeriod = payload.isGracePeriod === true;
 
-  const rawExpiresCandidate = (typeof payload.expiresAt === 'number' && Number.isFinite(payload.expiresAt) && payload.expiresAt > 0)
-    ? payload.expiresAt
-    : payload.paymentProcessorData?.next_billing_at;
-  let nextExpiresAt = null;
-  if (typeof rawExpiresCandidate === 'number' && Number.isFinite(rawExpiresCandidate) && rawExpiresCandidate > 0) {
-    nextExpiresAt = rawExpiresCandidate > 1e12
-      ? Math.floor(rawExpiresCandidate / 1000)
-      : Math.floor(rawExpiresCandidate);
-  }
+  const parsedTopExpires = parseExpiresTimestampSeconds(payload.expiresAt);
+  const nextExpiresAt = parsedTopExpires !== null
+    ? parsedTopExpires
+    : parseExpiresTimestampSeconds(payload.paymentProcessorData?.next_billing_at);
 
   let nextMasterAnlas = null;
   if (payload.trainingStepsLeft && typeof payload.trainingStepsLeft === 'object' && !Array.isArray(payload.trainingStepsLeft)) {
@@ -928,7 +978,7 @@ function syncTelemetry({ rescheduleHeartbeat = true } = {}) {
                   await seedApprovedUserV5Ledgers();
                 }
                 console.log(
-                  `[GuildWeave Harvester] Telemetry sync successful. Capacity: ${snapshot.rawProjected.toFixed(2)}% (clamped: ${snapshot.percent.toFixed(2)}%), C_base: ${snapshot.nominalDailyCompute.toFixed(2)}, Active: ${snapshot.subscriptionActive}, Grace: ${snapshot.isGracePeriod}, NextPoll: ${Math.round(snapshot.pollingIntervalMs / 1000)}s, Locked: ${snapshot.isHardLocked}`
+                  `[GuildWeave Harvester] Telemetry sync successful. Capacity: ${snapshot.rawProjected.toFixed(2)}% (clamped: ${snapshot.percent.toFixed(2)}%), C_base: ${snapshot.nominalDailyCompute.toFixed(2)}, Active: ${snapshot.subscriptionActive}, Grace: ${snapshot.isGracePeriod}, ExpiresAt: ${snapshot.masterExpiresAt}, AnchorExpires: ${snapshot.masterLastPaidExpiresAt}, CycleEpoch: ${snapshot.activeCycleEpoch}, NextPoll: ${Math.round(snapshot.pollingIntervalMs / 1000)}s, Locked: ${snapshot.isHardLocked}`
                 );
                 if (rescheduleHeartbeat && serverInstance && !isShuttingDown) {
                   scheduleNextHeartbeat();
@@ -1002,6 +1052,7 @@ app.use((req, res, next) => {
     getProjectionSnapshot: (now = Date.now()) => getTelemetrySnapshot(now),
     recordDispatch: (model, isBasePaid = false) => recordV5Dispatch(model, isBasePaid),
     recordAnlasSpend: (amount) => recordAnlasSpend(amount),
+    advanceCycle: (now = Date.now()) => advanceSubscriptionCycle(now),
     persistSurplusPool: (poolNcp) => persistSurplusPool(poolNcp),
     triggerSync: () => {
       const config = getRuntimeConfig();
@@ -1151,12 +1202,14 @@ module.exports = {
   syncTelemetry,
   seedApprovedUserV5Ledgers,
   normalizeTelemetryPeriod,
+  parseExpiresTimestampSeconds,
   computeProjectedCapacity,
   getPollingIntervalMs,
   getTelemetrySnapshot,
   applyUsageTelemetry,
   recordV5Dispatch,
   recordAnlasSpend,
+  advanceSubscriptionCycle,
   resetTelemetryState,
   hydrateSubscriptionState,
   persistSubscriptionCycleState,

@@ -8,6 +8,7 @@
  * period usage & historical archives (`GET /admin/cycles`, `?cycle_epoch=` on `/devices` & `/global-stats`),
  * unified canonical personal summaries (`GET /admin/user-summary`), live queue inspection/eviction
  * (`GET /admin/queue`, `POST /admin/queue/evict`), manual telemetry refresh (`POST /admin/refresh-telemetry`),
+ * manual billing-cycle rollover (`POST /admin/advance-cycle`),
  * immediate principal ledger sync on approval/linking/tier updates, and atomic balance adjustment /
  * debt reconciliation controls.
  * Supports canonical user_id, discord_id, and browser_id resolution across governance endpoints
@@ -113,6 +114,7 @@ function buildAdminTelemetryView(req, config, now = Date.now()) {
       subscriptionActive: req.telemetry?.subscriptionActive ?? true,
       isGracePeriod: req.telemetry?.isGracePeriod ?? false,
       masterExpiresAt: req.telemetry?.masterExpiresAt ?? null,
+      masterLastPaidExpiresAt: req.telemetry?.masterLastPaidExpiresAt ?? 0,
       activeCycleEpoch: req.telemetry?.activeCycleEpoch ?? null,
       masterAnlas: req.telemetry?.masterAnlas ?? null
     };
@@ -139,6 +141,7 @@ function buildAdminTelemetryView(req, config, now = Date.now()) {
       subscription_active: telemetrySnap.masterTokenExpired ? false : (isColdOrExpired ? null : telemetrySnap.subscriptionActive),
       is_grace_period: isColdOrExpired ? false : telemetrySnap.isGracePeriod,
       master_expires_at: telemetrySnap.masterExpiresAt,
+      master_last_paid_expires_at: telemetrySnap.masterLastPaidExpiresAt ?? 0,
       active_cycle_epoch: telemetrySnap.activeCycleEpoch,
       master_anlas: telemetrySnap.masterAnlas
     }
@@ -388,6 +391,33 @@ router.get('/cycles', async (req, res) => {
   try {
     const result = await listSubscriptionCycles(req);
     res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+/**
+ * Manually advances the active billing cycle epoch, starting a clean period_usage window
+ * and triggering fresh cycle Anlas quota resets on subsequent user requests.
+ */
+router.post('/advance-cycle', async (req, res) => {
+  if (!req.telemetry || typeof req.telemetry.advanceCycle !== 'function') {
+    return res.status(503).json({ error: 'Telemetry cycle coordinator unavailable.' });
+  }
+
+  try {
+    const { masterLastPaidExpiresAt, activeCycleEpoch, persistPromise } = req.telemetry.advanceCycle(Date.now());
+    if (persistPromise) {
+      const persisted = await persistPromise;
+      if (!persisted) {
+        return res.status(500).json({ error: 'Failed to persist new billing cycle epoch to SQLite.' });
+      }
+    }
+    res.json({
+      success: true,
+      active_cycle_epoch: activeCycleEpoch,
+      master_last_paid_expires_at: masterLastPaidExpiresAt
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
